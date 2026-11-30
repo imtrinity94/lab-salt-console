@@ -5,7 +5,8 @@ Runs on the Salt master next to salt-api, behind nginx at /console-api/. It
  - listens on the Salt event bus and records presence, job outcomes, an audit trail and notifications,
  - keeps the console's shared data (saved targets, saved jobs, settings) so every browser sees the same lists,
  - runs console schedules (recurring, once, cron) by publishing saved jobs,
- - serves dashboard metrics built from those records.
+ - serves dashboard metrics built from those records,
+ - runs OpenSCAP compliance assessments and remediation through Salt (see compliance.py).
 Clients log in at /login with the same PAM credentials salt-api uses and get a Salt eauth token, which every other
 request carries in X-Auth-Token and which is checked against the master's own token store.
 All data lives in one SQLite file (CONSOLE_DB, default /var/lib/salt-console/console.db).
@@ -34,7 +35,9 @@ import salt.runner
 import salt.utils.event
 from croniter import croniter
 
-VERSION = '1.4.1'
+import compliance
+
+VERSION = '1.5.0'
 DB_PATH = os.environ.get('CONSOLE_DB', '/var/lib/salt-console/console.db')
 HOST = '127.0.0.1'
 PORT = int(os.environ.get('CONSOLE_PORT', '8001'))
@@ -251,6 +254,8 @@ class Recorder:
                            'ON CONFLICT(minion) DO UPDATE SET last_seen=MAX(last_seen, excluded.last_seen)', (mid, ts, ts))
 
     def job_new(self, jid, d, ts):
+        if compliance.owns(jid):
+            return   # compliance runs keep their own activity and audit entries
         fun, user = str(d.get('fun') or ''), str(d.get('user') or '')
         tgt = fmt_tgt(d.get('tgt'))
         # manage.status / manage.up publish their own test.ping to all minions as root; that is a read, not a job someone ran
@@ -263,6 +268,9 @@ class Recorder:
 
     def job_ret(self, jid, mid, d, ts):
         self.seen([mid], ts)
+        if compliance.owns(jid):
+            compliance.on_job_ret(jid, mid, d, ts)
+            return
         fun = str(d.get('fun') or '')
         if QUIET_FUN.match(fun):
             return
@@ -784,7 +792,7 @@ ROUTES = [(m, re.compile('^' + p + '$'), f) for m, p, f in (
     ('POST', '/schedules/([0-9a-f]{32})/run', r_sched_run),
     ('GET', '/upcoming', r_upcoming), ('POST', '/origins', r_origins),
     ('GET', '/notifications', r_notes), ('POST', '/notifications/read', r_notes_read),
-    ('GET', '/audit', r_audit), ('GET', '/metrics', r_metrics))]
+    ('GET', '/audit', r_audit), ('GET', '/metrics', r_metrics)) + compliance.ROUTES]
 
 
 class Api(BaseHTTPRequestHandler):
@@ -861,8 +869,10 @@ def main():
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format='%(levelname)s %(threadName)s: %(message)s')
     STORE = Store(DB_PATH)
     AUTH = Auth()
+    compliance.init(store=STORE, opts=OPTS, audit=audit, notify=notify, kv_get=kv_get, kv_put=kv_put, ApiError=ApiError,
+                    TARGET_TYPES=TARGET_TYPES)
     rec = Recorder()
-    for target, args in ((event_loop, (rec,)), (scheduler_loop, ()), (retention_loop, ())):
+    for target, args in ((event_loop, (rec,)), (scheduler_loop, ()), (retention_loop, ()), (compliance.checker_loop, (STOP,))):
         threading.Thread(target=target, args=args, name=target.__name__, daemon=True).start()
     srv = ThreadingHTTPServer((HOST, PORT), Api)
     srv.daemon_threads = True

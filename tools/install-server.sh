@@ -1,15 +1,16 @@
 #!/bin/bash
 # tools/install-server.sh - installs or updates the console service on this Salt master. Run as root. Safe to run again.
 #  - /etc/salt/master.d/console.conf (presence events); restarts salt-master and salt-api only when it changed
-#  - nginx site with the web root, /salt-api/ and /console-api/; enables it, and reloads nginx when it changed
+#  - nginx site with the web root, /salt-api/, /console-api/ and /console-content/ (compliance content); enables it, and reloads nginx when it changed
 #  - systemd unit salt-console; always restarts the service so code changes take effect
 # Needs the TLS certificate at /etc/ssl/certs/salt-ui.crt and its key at /etc/ssl/private/salt-ui.key
 # (tools/bootstrap-master.sh creates a self-signed pair on a new master).
 set -eo pipefail
 cd "$(dirname "$0")/.."
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
-/opt/saltstack/salt/bin/python3.11 -m py_compile server/console_api.py && rm -rf server/__pycache__
+/opt/saltstack/salt/bin/python3.11 -m py_compile server/console_api.py server/compliance.py server/compliance_scan.py && rm -rf server/__pycache__
 install -d -m 700 /var/lib/salt-console
+install -d -m 755 /var/lib/salt-console-content   # SCAP content the minions download (Compliance)
 changed() { ! cmp -s "$1" "$2"; }
 if changed server/master-console.conf /etc/salt/master.d/console.conf; then
   install -m 644 server/master-console.conf /etc/salt/master.d/console.conf

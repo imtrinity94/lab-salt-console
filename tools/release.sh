@@ -26,9 +26,9 @@ PY
 for f in $(cat tools/scripts.txt); do node --check "www/$f"; done
 DEMO=1 node test/smoke.js 2>&1 | grep -v -e NODE_TLS -e trace-warnings
 API_PW="$API_PW" node test/smoke.js 2>&1 | grep -v -e NODE_TLS -e trace-warnings
-/opt/saltstack/salt/bin/python3.11 -m py_compile server/console_api.py && rm -rf server/__pycache__
+/opt/saltstack/salt/bin/python3.11 -m py_compile server/console_api.py server/compliance.py server/compliance_scan.py && rm -rf server/__pycache__
 started=$(systemctl show -p ActiveEnterTimestamp --value salt-console)
-if [ -z "$started" ] || [ "$(stat -c %Y server/console_api.py)" -gt "$(date -d "$started" +%s)" ]; then
+if [ -z "$started" ] || [ "$(stat -c %Y server/console_api.py server/compliance.py | sort -n | tail -1)" -gt "$(date -d "$started" +%s)" ]; then
   echo "The console service is not running the current server/console_api.py: run sudo bash tools/install-server.sh first"; exit 1
 fi
 API_PW="$API_PW" python3 test/api_test.py
