@@ -79,7 +79,7 @@ To explore every screen with sample data, without a login or a master behind it,
 | Notifications | Bell listing failed jobs, new pending keys, minions that disconnect and schedules that could not run | console service |
 | Settings | Theme, automatic logout, items per page, login banner, presence expiration, console service status | browser storage, files on the master |
 | Administration | Audit log of jobs and runner / wheel calls with the Salt user, plus changes made in the console (kept 90 days) | console service |
-| Compliance | Shown as Coming soon; not part of this version | |
+| Compliance | OpenSCAP policies (a benchmark profile such as CIS Level 1 Server, applied to a target): Run Assessment, per-check and per-minion results with a score, Remediate selected checks, exemptions, activity, CSV / JSON download; a benchmark library from ComplianceAsCode (download a release, import from a minion, or copy files) | console service, `cmd.run` on the minions, OpenSCAP |
 
 | | |
 |---|---|
@@ -165,12 +165,20 @@ you). It only restarts what changed:
 
 **`server/console_api.py`** is the console service. It is a single Python file run by systemd as `salt-console`,
 using the Python that ships with Salt (`/opt/saltstack/salt/bin/python3.11`), and it listens on `127.0.0.1:8001`
-behind nginx at `/console-api/`. It keeps its data in `/var/lib/salt-console/console.db` (SQLite). It has three
+behind nginx at `/console-api/`. It keeps its data in `/var/lib/salt-console/console.db` (SQLite). It has four
 background threads:
 
 - **event loop**: reads the master's event bus and records presence, job outcomes, the audit trail and notifications;
 - **scheduler**: every 10 seconds, starts console schedules that are due, through Salt's LocalClient or RunnerClient;
-- **retention**: hourly, removes data past its retention period.
+- **retention**: hourly, removes data past its retention period;
+- **compliance checker**: every 30 seconds, finishes compliance runs whose results it missed (for example after a
+  restart) from the job cache, and times out minions that never answer.
+
+**`server/compliance.py`** is the Compliance part of the service (policies, runs, results, exemptions and the
+benchmark library), and **`server/compliance_scan.py`** is the script it sends to each minion: it installs the
+OpenSCAP scanner if needed, downloads the benchmark from the master, checks its SHA-256, runs `oscap xccdf eval`
+(with `--remediate` for remediation) and returns one line of JSON with the result of every check. See
+[How compliance works](#how-compliance-works).
 
 Its HTTP routes cover login (`/login` issues a Salt eauth token), shared targets and jobs (versioned, so a stale
 write is refused), settings, presence, schedules, Upcoming, job origins, notifications, the audit log, the dashboard
@@ -191,7 +199,8 @@ metrics, and `/health`.
 | `jobs.js` | Saved job definitions (`salt` and `salt-run`), running them, job download and Stop Job, and Success / Failed / Not Returned counts on Activity |
 | `minions.js` | Minions list, minion pages, presence pills, Needs Reboot, and Reports |
 | `settings.js` | User Preferences, Login Banner, and the File Server / Pillar saltenv selector, rename and delete |
-| `console.js` | Client for the console service: second login, shared targets and jobs, presence, notifications bell, dashboard charts, schedules, Upcoming, job origins, Audit Log, Console Service settings, Compliance page |
+| `console.js` | Client for the console service: second login, shared targets and jobs, presence, notifications bell, dashboard charts, schedules, Upcoming, job origins, Audit Log, Console Service settings |
+| `compliance.js` | Compliance: policies, Report / Checks / Minions / Exemptions / Activity tabs, Remediate and Exempt, the Benchmarks library and check pages, and its sample data |
 | `boot.js` | Loaded last; starts routing once every module has registered |
 
 `index.html` loads them, and `app.css` holds the styling (light and dark).
@@ -202,7 +211,7 @@ metrics, and `/health`.
 |---|---|---|
 | `master-lab.conf` | `/etc/salt/master.d/lab.conf` | `user: root` (PAM needs it), `auto_accept: False`, file and pillar roots, PAM external auth for the login user, the netapi clients the console uses, rest_cherrypy on `127.0.0.1:8000` without TLS, 30-day job retention |
 | `server/master-console.conf` | `/etc/salt/master.d/console.conf` | `presence_events: True` |
-| `server/nginx-salt-ui.conf` | `/etc/nginx/sites-available/salt-ui` | HTTPS on 443 (80 redirects), web root `/opt/salt-ui/www`, `/salt-api/` to port 8000, `/console-api/` to port 8001 |
+| `server/nginx-salt-ui.conf` | `/etc/nginx/sites-available/salt-ui` | HTTPS on 443 (80 redirects), web root `/opt/salt-ui/www`, `/salt-api/` to port 8000, `/console-api/` to port 8001, `/console-content/` serving the compliance benchmarks from `/var/lib/salt-console-content` |
 | `server/salt-console.service` | `/etc/systemd/system/salt-console.service` | Runs the console service as root with Salt's Python and restarts it on failure |
 
 ### Development and release scripts
@@ -213,7 +222,8 @@ metrics, and `/health`.
 | `tools/scripts.txt` | Load order of the `www/` scripts |
 | `test/smoke.js` | Renders every page outside a browser: `DEMO=1 node test/smoke.js` on sample data, `API_PW=... node test/smoke.js` against the live master |
 | `test/extra.json` | Extra pages (tabs and sub-pages) for the smoke test |
-| `test/api_test.py` | 13 end-to-end checks of the console service through nginx: auth, event bus, presence, shared lists, schedules (recurring, cron, Run Now, the scheduler itself), audit, notifications, metrics. It removes everything it creates. |
+| `test/extra-demo.json` | Pages that exist only in sample data (a compliance policy, benchmark and check) |
+| `test/api_test.py` | 17 end-to-end checks of the console service through nginx: auth, event bus, presence, shared lists, schedules (recurring, cron, Run Now, the scheduler itself), audit, notifications, metrics, and compliance (content library, policy validation, an assessment of the master's own minion, exemptions). It removes everything it creates. |
 
 ## How the console service works
 
@@ -233,14 +243,40 @@ metrics, and `/health`.
 - **If the service is down,** everything that talks directly to Salt keeps working, and pages that need the service
   say so.
 
+## How compliance works
+
+- **Content.** Benchmarks are SCAP source datastreams (`ssg-<product>-ds.xml`) from the open source
+  [ComplianceAsCode](https://github.com/ComplianceAsCode/content) project, the content behind `scap-security-guide`.
+  Each one holds many profiles: CIS Level 1 / 2, DISA STIG, PCI-DSS, ANSSI and others, depending on the system.
+  The console gets them three ways: **Download Content** (a GitHub release, checked against its published SHA-512),
+  **Import from Minion** (the `scap-security-guide` package installed on a minion, which is how Rocky Linux gets its own
+  `ssg-rl9-ds.xml`), or files copied to `/var/lib/salt-console-content` and **Rescan Folder** (no internet needed).
+  Each benchmark is stored under its SHA-256 and indexed (profiles, checks, severity, CIS section, fix script).
+- **Assessment.** A policy is a benchmark profile plus a Salt target. Run Assessment sends `compliance_scan.py`
+  through `cmd.run` (on stdin, to the minion's own Salt Python). Each minion installs `openscap-scanner` (or
+  `libopenscap8` on Ubuntu 22.04) if it has none, downloads the benchmark from `https://<master>/console-content/`,
+  checks the SHA-256 it got over Salt's authenticated channel, runs `oscap xccdf eval` and returns one JSON line with
+  every check's result. The ~10 MB XML report stays on the minion and is deleted.
+- **Results.** pass and fixed are Compliant, fail is Not compliant, notapplicable is Not applicable, error and unknown
+  stay as they are. Each minion shows its last assessment, with any later remediation laid over it. The score is
+  Compliant / (Compliant + Not compliant); exempt checks are left out of it.
+- **Remediation** runs `oscap xccdf eval --remediate` for the selected checks only, on the minions where they are not
+  compliant: OpenSCAP runs each check's shell fix from the benchmark as root and checks it again. Fixes change real
+  configuration (SSH, PAM, kernel parameters, file permissions); some need a reboot. Try them on a test minion first.
+- **Tested** with ComplianceAsCode 0.1.83 on Ubuntu 24.04 (OpenSCAP 1.3.9), Ubuntu 22.04 (OpenSCAP 1.2.17, which
+  takes one `--rule` at a time, so the scanner runs a remediation rule by rule there) and Rocky Linux 9.8 (OpenSCAP
+  1.3.16 with Rocky's own `ssg-rl9-ds.xml`). A full CIS Level 1 Server assessment takes about 30 to 150 seconds per
+  minion.
+
 ## Known limits
 
 - There is no role-based access control: whoever logs in gets the rights the master's `external_auth` gives that
   user. It is meant for POCs only.
 - The service runs as root and its code lives in `/opt/salt-ui`, so anyone who can write there can change what runs
   as root.
-- The Compliance and Vulnerability content of commercial consoles (CIS / STIG benchmarks, vendor advisory feeds) is
-  licensed and not included.
+- Compliance uses the open source ComplianceAsCode content, not the licensed CIS-CAT or VMware Salt compliance
+  library. Its CIS profiles follow the CIS benchmarks closely but are not certified by CIS.
+- Vulnerability is not part of this version.
 
 ## Repository layout
 
@@ -249,6 +285,8 @@ vcfa/salt-node-ubuntu.yaml VCF Automation / Aria Automation cloud template (mast
 tools/bootstrap-master.sh  turns an Ubuntu 24.04 VM into a Salt master running the console
 tools/install-server.sh    installs or updates the console service, nginx site and master setting
 server/console_api.py      the console service
+server/compliance.py       compliance: policies, runs, results, exemptions, benchmark library
+server/compliance_scan.py  the scanner script sent to each minion (OpenSCAP)
 server/*.conf, *.service   nginx site, master setting and systemd unit
 www/                       the web console (load order in tools/scripts.txt)
 master-lab.conf            Salt master settings used by the install

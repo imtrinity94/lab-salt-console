@@ -400,6 +400,47 @@ saltenv.
 
 ![Highstate](images/09-highstate.png)
 
+### Compliance
+
+**Compliance** checks minions against security benchmarks with OpenSCAP, the way the VMware Salt console does with
+its own library, but with the open source [ComplianceAsCode](https://github.com/ComplianceAsCode/content) content
+(CIS, DISA STIG, PCI-DSS, ANSSI and more).
+
+1. **Get the benchmarks.** Open **Compliance > Benchmarks** and click **Download Content**. The master downloads a
+   ComplianceAsCode release from GitHub (about 200 MB, checked against its SHA-512) and keeps the products you list,
+   by default `ubuntu2404 ubuntu2204 rhel9 almalinux9`. Other options on the same page:
+   - **Import from Minion** copies the content of the `scap-security-guide` package installed on a minion. Use it for
+     systems the release does not cover; for Rocky Linux run `sudo dnf install -y scap-security-guide` on a Rocky
+     minion and import `ssg-rl9-ds.xml`.
+   - Without internet access, copy `ssg-<product>-ds.xml` files to `/var/lib/salt-console-content` on the master and
+     click **Rescan Folder**.
+   - **Content URL** is the master's address as the minions reach it (for example `https://10.20.44.77`). By default
+     the console uses the address your browser uses.
+2. **Create a policy.** Under **Compliance > Policies** click **Create Policy**, choose the benchmark that matches the
+   minions' operating system, a profile (for example *CIS ... Level 1 - Server*) and the target.
+3. **Run Assessment.** Each targeted minion installs the OpenSCAP scanner the first time (apt or dnf), downloads the
+   benchmark from the master, checks it and runs it. A CIS Level 1 Server profile takes about 30 to 150 seconds per
+   minion; the **Activity** tab follows the run.
+4. **Read the results.** The policy has five tabs:
+   - **Report**: the score (Compliant / (Compliant + Not compliant)), counts per result, a score per minion, failing
+     checks by severity and the top failing checks.
+   - **Checks**: every check of the profile with its severity, CIS section and how many minions are in each result.
+     Expand a row for the result on each minion; click the title for the description, rationale and fix script.
+   - **Minions**: a score and counts per minion, the OS and OpenSCAP version, and any error.
+   - **Exemptions** and **Activity** (every assessment and remediation, with the Salt job).
+5. **Remediate or exempt.** On **Checks**, select checks and click **Remediate** to run the benchmark's fix as root
+   on the minions where they are not compliant (then they are checked again), or **Exempt** them on one or all
+   minions with a reason. Remediation changes real configuration such as SSH, PAM and kernel settings; try it on a
+   test minion first.
+
+**Download CSV** and **Download JSON** export the results of a policy.
+
+![Compliance policies](images/14-compliance-policies.png)
+
+![Compliance checks of a policy](images/15-compliance-checks.png)
+
+![Compliance benchmarks](images/16-compliance-benchmarks.png)
+
 ### Administration and settings
 
 **Administration > Audit Log** records every job and runner or wheel call with the Salt user who made it, plus
@@ -468,7 +509,8 @@ to a specific release, use `sudo git checkout v1.4.1` instead of `git pull`.
 ### 8.2 Back up and restore the console data
 
 All console data lives in one SQLite file: saved targets and jobs, schedules, settings, the audit log,
-notifications and chart history. Salt's own data (keys, the job cache, `/srv`) is separate, so back up `/etc/salt`
+notifications, chart history and compliance policies, results and exemptions. Compliance benchmarks are in
+`/var/lib/salt-console-content`; download or import them again after a restore, or back up that folder too. Salt's own data (keys, the job cache, `/srv`) is separate, so back up `/etc/salt`
 and `/srv` as well.
 
 ```bash
@@ -521,6 +563,10 @@ sudo nginx -t && sudo systemctl reload nginx
 | HTTP 500 "Failed to import runners" now and then | salt-api handles one runner call at a time. The console queues its calls and retries reads once. If it keeps happening, restart salt-api. |
 | Browser certificate warning | The certificate is self-signed. Replace it ([8.4](#84-replace-the-tls-certificate)) or trust it in the browser. |
 | A schedule did not run while the master was down | This is by design. A run found more than 5 minutes late is skipped and recorded, not started late. The bell and the audit log say which runs were skipped. |
+| Compliance: a minion shows "cannot download the content" | The minion can't reach the master on HTTPS at the content URL. Set **Compliance > Benchmarks > Content URL** to the master's address as the minions see it, and allow port 443 from the minions. |
+| Compliance: every check is Not applicable | The benchmark does not match the minion's operating system (for example an Ubuntu 24.04 benchmark on Ubuntu 22.04). Use a policy with the matching benchmark. |
+| Compliance: "installing the OpenSCAP scanner failed" | The minion could not install `openscap-scanner` (or `libopenscap8` on Ubuntu 22.04) from its package repositories. Install it by hand and run the assessment again. |
+| Compliance: Download Content fails | The master needs HTTPS access to github.com. Otherwise copy the `ssg-*-ds.xml` files to `/var/lib/salt-console-content` and click **Rescan Folder**. |
 | `install-server.sh` stops at `nginx -t` | The certificate or key file is missing or unreadable. See [8.4](#84-replace-the-tls-certificate). The previous site file is restored automatically. |
 
 ## 10. Uninstall
@@ -530,7 +576,7 @@ sudo systemctl disable --now salt-console
 sudo rm -f /etc/systemd/system/salt-console.service /etc/nginx/sites-enabled/salt-ui /etc/nginx/sites-available/salt-ui /etc/salt/master.d/console.conf
 sudo systemctl daemon-reload
 sudo systemctl reload nginx
-sudo rm -rf /opt/salt-ui /var/lib/salt-console
+sudo rm -rf /opt/salt-ui /var/lib/salt-console /var/lib/salt-console-content
 ```
 
 This leaves Salt itself installed. Remove it with `sudo apt-get purge salt-master salt-api salt-minion` if you no
