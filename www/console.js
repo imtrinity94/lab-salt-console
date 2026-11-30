@@ -322,11 +322,6 @@ routes.audit = async function () {
 };
 acts.dlaudit = () => download('audit-log.json', JSON.stringify(lastAudit, null, 2));
 
-// ---------- Compliance (not built yet) ----------
-addNav(null, '#/compliance', 'Compliance', 'Config');
-(function () { const a = $('.nav a[href="#/compliance"] .nl'); if (a) a.insertAdjacentHTML('beforeend', ' <span class="soon">Coming soon</span>'); })();
-routes.compliance = async () => '<h1>Compliance <span class="soon big">Coming soon</span></h1><div class="note">Compliance is not part of this version. It is planned to assess minions against a library of lab checks (Salt states run in test mode), show Compliant / Not compliant / Not applicable / Error per check and minion, remediate failed checks and support exemptions. The checks will be written for this lab; licensed CIS and STIG benchmark content will not be included.</div>';
-
 // ---------- Settings: Console Service ----------
 addNav('Settings', '#/settings/service', 'Console Service');
 const baseSettings = routes.settings;
