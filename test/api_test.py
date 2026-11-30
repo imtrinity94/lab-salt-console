@@ -192,11 +192,69 @@ def _():
     assert len(m['events']) == 48 and len(m['jobs']['ok']) == 48 and sum(m['events']) > 0, m
 
 
+@check('compliance: content library and policy validation')
+def _():
+    b = C('GET', '/compliance/benchmarks')
+    assert 'content' in b and isinstance(b['items'], list), b
+    mine = [x for x in b['items'] if x['product'] == 'ubuntu2404']
+    assert mine, 'no ubuntu2404 benchmark: download content under Compliance > Benchmarks first'
+    bm = mine[0]
+    prof = next(p for p in bm['profiles'] if p['id'].endswith('cis_level1_server'))
+    state['cmp_bench'], state['cmp_prof'] = bm['id'], prof['id']
+    C('POST', '/compliance/policies', {'name': '', 'benchmarkId': bm['id'], 'profileId': prof['id'], 'tgt': MINION}, 400)
+    C('POST', '/compliance/policies', {'name': '[TEST] bad', 'benchmarkId': bm['id'], 'profileId': 'nope', 'tgt': MINION}, 404)
+    C('POST', '/compliance/policies', {'name': '[TEST] bad', 'benchmarkId': 'a' * 64, 'profileId': prof['id'], 'tgt': MINION}, 404)
+    ch = C('GET', '/compliance/benchmarks/%s/checks?profile=%s' % (bm['id'], prof['id']))
+    assert len(ch['items']) == prof['checks'] and all(x['title'] for x in ch['items']), len(ch['items'])
+    one = C('GET', '/compliance/benchmarks/%s/checks/%s' % (bm['id'], ch['items'][0]['rule']))
+    assert one['description'] and prof['title'] in one['profiles'], one
+
+
+@check('compliance: assessment of the master minion returns a result for every check')
+def _():
+    p = C('POST', '/compliance/policies', {'name': '[TEST] api compliance', 'benchmarkId': state['cmp_bench'],
+                                           'profileId': state['cmp_prof'], 'tgt': MINION, 'tt': 'list'})
+    state['cmp_pol'] = p['id']
+    r = C('POST', '/compliance/policies/%s/assess' % p['id'], {})
+    assert r['minions'] == [MINION], r
+    run = wait_for(lambda: (lambda a: a if a and a['status'] != 'running' else None)(
+        (C('GET', '/compliance/policies/%s/activity' % p['id'])['items'] or [None])[0]), 600, 10)
+    assert run and run['status'] == 'done', run
+    s = C('GET', '/compliance/policies/' + p['id'])['summary']
+    m = s['minions'][0]
+    assert m['minion'] == MINION and m['ok'] and m['score'] is not None, m
+    assert sum(m['counts'].values()) == C('GET', '/compliance/policies/' + p['id'])['checks'], m['counts']
+    assert not [a for a in C('GET', '/audit?limit=50')['items'] if a['jid'] == r['jid'] and a['kind'] == 'job'], 'compliance job leaked into the job audit'
+
+
+@check('compliance: exemptions move a check out of the score')
+def _():
+    pid = state['cmp_pol']
+    ch = C('GET', '/compliance/policies/%s/checks' % pid)
+    fail = [x for x in ch['checks'] if x['minions'].get(MINION) == 'noncompliant']
+    assert fail, 'expected at least one Not compliant check on the master'
+    before = C('GET', '/compliance/policies/' + pid)['summary']['counts']
+    C('POST', '/compliance/policies/%s/exemptions' % pid, {'rules': [fail[0]['rule']], 'minion': MINION}, 400)  # no reason
+    e = C('POST', '/compliance/policies/%s/exemptions' % pid, {'rules': [fail[0]['rule']], 'minion': MINION, 'reason': 'api test'})
+    after = C('GET', '/compliance/policies/' + pid)['summary']['counts']
+    assert after['exempt'] == before['exempt'] + 1 and after['noncompliant'] == before['noncompliant'] - 1, (before, after)
+    C('DELETE', '/compliance/policies/%s/exemptions/%d' % (pid, e['items'][0]['id']))
+    assert C('GET', '/compliance/policies/' + pid)['summary']['counts'] == before
+
+
+@check('compliance: a remediation must name checks of the profile')
+def _():
+    C('POST', '/compliance/policies/%s/remediate' % state['cmp_pol'], {'rules': ['not_a_rule']}, 400)
+
+
 @check('clean-up: test schedules and jobs removed')
 def _():
     for k in ('s1', 's2', 's3', 's4'):
         if state.get(k):
             C('DELETE', '/schedules/' + state[k])
+    if state.get('cmp_pol'):
+        C('DELETE', '/compliance/policies/' + state['cmp_pol'])
+    assert not [p for p in C('GET', '/compliance/policies')['items'] if p['name'].startswith('[TEST] ')]
     left = [x for x in C('GET', '/schedules')['items'] if x['name'].startswith('[TEST] ')]
     assert not left, left
     cur = C('GET', '/shared/jobs')
