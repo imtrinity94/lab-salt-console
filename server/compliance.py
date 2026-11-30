@@ -272,11 +272,27 @@ def import_from_minion(minion, name, user):
         raise err(400, 'Choose one of the datastreams the minion has.')
     if name not in minion_files(minion):
         raise err(404, '%s has no %s/%s. Install the scap-security-guide package on it first.' % (minion, MINION_CONTENT, name))
-    out = str(minion_cmd(minion, 'gzip -c %s/%s | base64 -w0' % (MINION_CONTENT, name), 300))
+    # Salt trims returns larger than about 1 MB, so the compressed file comes over in 512 KB pieces.
+    tmpgz = '/tmp/salt-console-%s.gz' % uuid.uuid4().hex
     try:
-        data = gzip.decompress(base64.b64decode(out.strip()))
-    except Exception:
-        raise err(502, 'The file did not arrive intact from %s: %s' % (minion, out[:200]))
+        size = str(minion_cmd(minion, 'gzip -c %s/%s > %s && stat -c %%s %s' % (MINION_CONTENT, name, tmpgz, tmpgz), 300)).strip()
+        if not size.isdigit():
+            raise err(502, 'Could not compress %s on %s: %s' % (name, minion, size[:200]))
+        chunk, parts = 512 * 1024, []
+        for i in range((int(size) + chunk - 1) // chunk):
+            part = str(minion_cmd(minion, 'dd if=%s bs=%d skip=%d count=1 status=none | base64 -w0' % (tmpgz, chunk, i), 120)).strip()
+            parts.append(base64.b64decode(part))
+        blob = b''.join(parts)
+        if len(blob) != int(size):
+            raise err(502, 'The file did not arrive intact from %s (%d of %s bytes).' % (minion, len(blob), size))
+        data = gzip.decompress(blob)
+    except (ValueError, OSError) as e:
+        raise err(502, 'The file did not arrive intact from %s: %s' % (minion, e))
+    finally:
+        try:
+            minion_cmd(minion, 'rm -f %s' % tmpgz, 60)
+        except Exception:
+            pass
     tmp = os.path.join(WORK_DIR, name)
     with open(tmp, 'wb') as fh:
         fh.write(data)
