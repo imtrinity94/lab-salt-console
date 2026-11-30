@@ -15,6 +15,7 @@ console_api.py calls init() with its store and helpers, adds ROUTES to its own, 
 jobs this module started to on_job_new() / on_job_ret().
 """
 import base64
+import gzip
 import hashlib
 import json
 import logging
@@ -237,6 +238,56 @@ def rescan(user):
             failed.append('%s (%s)' % (name, e))
     C['audit'](time.time(), user, 'compliance', 'rescanned content', CONTENT_DIR, 'added %s' % (', '.join(added) or 'nothing'))
     return {'added': added, 'failed': failed}
+
+
+MINION_CONTENT = '/usr/share/xml/scap/ssg/content'
+
+
+def minion_cmd(minion, cmd, timeout=120):
+    if not re.match(r'^[\w.-]+$', minion or ''):
+        raise err(400, 'Choose a minion.')
+    lc = salt.client.LocalClient(mopts=dict(C['opts']))
+    try:
+        ret = lc.cmd(minion, 'cmd.run', [cmd], tgt_type='glob', timeout=timeout,
+                     kwarg={'python_shell': True, 'output_loglevel': 'quiet'})
+    finally:
+        try:
+            lc.destroy()
+        except Exception:
+            pass
+    if minion not in (ret or {}):
+        raise err(504, 'Minion %s did not answer.' % minion)
+    return ret[minion]
+
+
+def minion_files(minion):
+    """Datastreams of the scap-security-guide package installed on a minion (for example ssg-rl9-ds.xml on Rocky Linux)."""
+    out = minion_cmd(minion, 'ls -1 %s/ssg-*-ds.xml 2>/dev/null; true' % MINION_CONTENT, 60)
+    files = [os.path.basename(x.strip()) for x in str(out).splitlines() if re.match(r'^%s/ssg-[a-z0-9]+-ds\.xml$' % MINION_CONTENT, x.strip())]
+    return files
+
+
+def import_from_minion(minion, name, user):
+    if not re.match(r'^ssg-[a-z0-9]+-ds\.xml$', name or ''):
+        raise err(400, 'Choose one of the datastreams the minion has.')
+    if name not in minion_files(minion):
+        raise err(404, '%s has no %s/%s. Install the scap-security-guide package on it first.' % (minion, MINION_CONTENT, name))
+    out = str(minion_cmd(minion, 'gzip -c %s/%s | base64 -w0' % (MINION_CONTENT, name), 300))
+    try:
+        data = gzip.decompress(base64.b64decode(out.strip()))
+    except Exception:
+        raise err(502, 'The file did not arrive intact from %s: %s' % (minion, out[:200]))
+    tmp = os.path.join(WORK_DIR, name)
+    with open(tmp, 'wb') as fh:
+        fh.write(data)
+    try:
+        sha, new = index_file(tmp, 'scap-security-guide on %s' % minion)
+    except ValueError as e:
+        raise err(400, '%s is not a usable datastream: %s' % (name, e))
+    finally:
+        os.remove(tmp)
+    C['audit'](time.time(), user, 'compliance', 'imported content', name, 'from %s%s' % (minion, '' if new else ' (already present)'))
+    return {'id': sha, 'new': new}
 
 
 def _download(version, products, user):
@@ -682,6 +733,16 @@ def r_content_rescan(h, user, qs):
     return rescan(user)
 
 
+def r_minion_files(h, user, qs):
+    minion = (qs.get('minion') or [''])[0]
+    return {'minion': minion, 'dir': MINION_CONTENT, 'files': minion_files(minion)}
+
+
+def r_minion_import(h, user, qs):
+    b = h.body()
+    return import_from_minion(str(b.get('minion') or ''), str(b.get('file') or ''), user)
+
+
 def r_settings_put(h, user, qs):
     b = h.body()
     cur = settings()
@@ -845,6 +906,8 @@ ROUTES = (
     ('GET', '/compliance/benchmarks/([0-9a-f]{64})/checks/([\\w.-]+)', r_rule),
     ('POST', '/compliance/content/download', r_content_download),
     ('POST', '/compliance/content/rescan', r_content_rescan),
+    ('GET', '/compliance/content/minion', r_minion_files),
+    ('POST', '/compliance/content/minion', r_minion_import),
     ('PUT', '/compliance/settings', r_settings_put),
     ('GET', '/compliance/policies', r_policies),
     ('POST', '/compliance/policies', r_policy_create),
