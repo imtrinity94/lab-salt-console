@@ -278,11 +278,22 @@ def import_from_minion(minion, name, user):
         size = str(minion_cmd(minion, 'gzip -c %s/%s > %s && stat -c %%s %s' % (MINION_CONTENT, name, tmpgz, tmpgz), 300)).strip()
         if not size.isdigit():
             raise err(502, 'Could not compress %s on %s: %s' % (name, minion, size[:200]))
-        chunk, parts = 512 * 1024, []
-        for i in range((int(size) + chunk - 1) // chunk):
-            part = str(minion_cmd(minion, 'dd if=%s bs=%d skip=%d count=1 status=none | base64 -w0' % (tmpgz, chunk, i), 120)).strip()
-            parts.append(base64.b64decode(part))
-        blob = b''.join(parts)
+        # Now and then one return goes missing in transit (seen with 512 KB pieces); a missing piece is fetched again as halves.
+        def piece(off, n):
+            try:
+                out = minion_cmd(minion, 'tail -c +%d %s | head -c %d | base64 -w0' % (off + 1, tmpgz, n), 20)
+            except C['ApiError']:
+                out = None
+            if isinstance(out, str) and re.match(r'^[A-Za-z0-9+/=]*$', out.strip()):
+                data = base64.b64decode(out.strip())
+                if len(data) == n:
+                    return data
+            if n <= 16384:
+                raise err(502, 'Piece at byte %d of %s did not arrive from %s.' % (off, name, minion))
+            half = n // 2
+            return piece(off, half) + piece(off + half, n - half)
+        total, chunk = int(size), 256 * 1024
+        blob = b''.join(piece(off, min(chunk, total - off)) for off in range(0, total, chunk))
         if len(blob) != int(size):
             raise err(502, 'The file did not arrive intact from %s (%d of %s bytes).' % (minion, len(blob), size))
         data = gzip.decompress(blob)
