@@ -192,6 +192,26 @@ def _():
     assert len(m['events']) == 48 and len(m['jobs']['ok']) == 48 and sum(m['events']) > 0, m
 
 
+@check('job cache reads through the service match salt-api and start no runner job')
+def _():
+    t = time.time()
+    mine = C('GET', '/jobs')
+    took = time.time() - t
+    assert isinstance(mine, dict) and mine, 'empty job list'
+    ping = [j for j, v in mine.items() if v.get('Function') == 'test.ping']
+    assert ping, 'no test.ping job in the cache'
+    jid = max(ping)
+    a = C('GET', '/jobs/' + jid)
+    b = salt_job(jid)
+    assert a.get('Result') == b.get('Result') and a.get('Function') == b.get('Function'), (a, b)
+    C('GET', '/jobs/notajid', None, 404)
+    before = len(C('GET', '/jobs'))
+    for _ in range(3):
+        C('GET', '/jobs/' + jid)
+    assert len(C('GET', '/jobs')) == before, 'reading the cache added jobs'
+    assert took < 10, 'listing the job cache took %.1f s' % took
+
+
 @check('compliance: content library and policy validation')
 def _():
     b = C('GET', '/compliance/benchmarks')

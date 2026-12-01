@@ -8,7 +8,7 @@
 set -eo pipefail
 cd "$(dirname "$0")/.."
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
-/opt/saltstack/salt/bin/python3.11 -m py_compile server/console_api.py server/compliance.py server/compliance_scan.py && rm -rf server/__pycache__
+/opt/saltstack/salt/bin/python3.11 -m py_compile server/console_api.py server/compliance.py server/compliance_scan.py server/jobcache.py && rm -rf server/__pycache__
 install -d -m 700 /var/lib/salt-console
 install -d -m 755 /var/lib/salt-console-content   # SCAP content the minions download (Compliance)
 changed() { ! cmp -s "$1" "$2"; }

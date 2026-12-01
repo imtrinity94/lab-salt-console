@@ -34,6 +34,21 @@ async function capi(method, path, body) {
   if (!r.ok) { const err = new Error((j && j.error) || 'The console service returned HTTP ' + r.status + '.'); err.status = r.status; throw err; }
   return j;
 }
+// Job cache reads (jobs.list_jobs, jobs.list_job) come from the console service, which reads the cache directly:
+// through salt-api each one starts a runner (most of a second, one at a time, and a runner job of its own).
+// If the service is down or older, the call goes to salt-api as before.
+(function () {
+  const viaSalt = raw;
+  raw = async function (path, body) {
+    const low = Array.isArray(body) ? body[0] : null;
+    if (!DEMO && ctoken && path === '/' && low && low.client === 'runner' && SHARED.ok !== false &&
+        (low.fun === 'jobs.list_jobs' && Object.keys(low).length === 2 || low.fun === 'jobs.list_job' && /^\d{20}$/.test(String(low.jid)))) {
+      try { return await capi('GET', low.fun === 'jobs.list_jobs' ? '/jobs' : '/jobs/' + low.jid); }
+      catch (e) { /* fall back to salt-api */ }
+    }
+    return viaSalt(path, body);
+  };
+})();
 const svcNote = () => SHARED.ok === false ? '<div class="alert">The console service on the master is not reachable, so saved targets, saved jobs, schedules, presence history and notifications are unavailable. Everything that talks straight to Salt still works.</div>' : '';
 
 // One login form signs in to both: salt-api returns a web session id, the console service returns a Salt eauth token.

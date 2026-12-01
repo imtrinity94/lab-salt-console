@@ -180,8 +180,9 @@ OpenSCAP scanner if needed, downloads the benchmark from the master, checks its 
 (with `--remediate` for remediation) and returns one line of JSON with the result of every check. See
 [How compliance works](#how-compliance-works).
 
-Its HTTP routes cover login (`/login` issues a Salt eauth token), shared targets and jobs (versioned, so a stale
-write is refused), settings, presence, schedules, Upcoming, job origins, notifications, the audit log, the dashboard
+Its HTTP routes cover login (`/login` issues a Salt eauth token), job cache reads (`/jobs`, `/jobs/<jid>`, served by
+`server/jobcache.py` straight from the master's job cache, much faster than a salt-api runner call), shared targets
+and jobs (versioned, so a stale write is refused), settings, presence, schedules, Upcoming, job origins, notifications, the audit log, the dashboard
 metrics, and `/health`.
 
 **`www/`** is the web console: plain HTML, CSS and JavaScript with no build step, loaded in the order listed in
@@ -223,7 +224,7 @@ metrics, and `/health`.
 | `test/smoke.js` | Renders every page outside a browser: `DEMO=1 node test/smoke.js` on sample data, `API_PW=... node test/smoke.js` against the live master |
 | `test/extra.json` | Extra pages (tabs and sub-pages) for the smoke test |
 | `test/extra-demo.json` | Pages that exist only in sample data (a compliance policy, benchmark and check) |
-| `test/api_test.py` | 17 end-to-end checks of the console service through nginx: auth, event bus, presence, shared lists, schedules (recurring, cron, Run Now, the scheduler itself), audit, notifications, metrics, and compliance (content library, policy validation, an assessment of the master's own minion, exemptions). It removes everything it creates. |
+| `test/api_test.py` | 18 end-to-end checks of the console service through nginx: auth, event bus, presence, shared lists, job cache reads, schedules (recurring, cron, Run Now, the scheduler itself), audit, notifications, metrics, and compliance (content library, policy validation, an assessment of the master's own minion, exemptions). It removes everything it creates. |
 
 ## How the console service works
 
@@ -287,6 +288,7 @@ tools/install-server.sh    installs or updates the console service, nginx site a
 server/console_api.py      the console service
 server/compliance.py       compliance: policies, runs, results, exemptions, benchmark library
 server/compliance_scan.py  the scanner script sent to each minion (OpenSCAP)
+server/jobcache.py         direct reads of the master job cache
 server/*.conf, *.service   nginx site, master setting and systemd unit
 www/                       the web console (load order in tools/scripts.txt)
 master-lab.conf            Salt master settings used by the install

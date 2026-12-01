@@ -36,6 +36,7 @@ import salt.utils.event
 from croniter import croniter
 
 import compliance
+import jobcache
 
 VERSION = '1.5.0'
 DB_PATH = os.environ.get('CONSOLE_DB', '/var/lib/salt-console/console.db')
@@ -57,6 +58,7 @@ STOP = threading.Event()
 STATE = {'startedAt': time.time(), 'bus': 'starting', 'events': 0, 'lastEvent': None, 'scheduler': 'starting', 'lastTick': None}
 OPTS = salt.config.master_config('/etc/salt/master')
 STORE = None
+JOBS = None   # jobcache.JobCache: direct reads of the master job cache
 AUTH = None
 
 
@@ -217,11 +219,14 @@ class Recorder:
         parts = tag.split('/')
         if tag.startswith('salt/job/') and len(parts) >= 4:
             if parts[3] == 'new':
+                JOBS.invalidate()
                 self.job_new(parts[2], data, ts)
             elif parts[3] == 'ret' and len(parts) >= 5:
                 self.job_ret(parts[2], parts[4], data, ts)
         elif (tag.startswith('salt/run/') or tag.startswith('salt/wheel/')) and len(parts) >= 4:
             if parts[3] == 'new':
+                if parts[1] == 'run' and not re.match(r'^runner\.(jobs|manage|fileserver|config)\.', str(data.get('fun') or '')):
+                    JOBS.invalidate()
                 self.master_new(parts[1], parts[2], data, ts)
             elif parts[3] == 'ret':
                 self.master_ret(parts[2], data, ts)
@@ -752,6 +757,14 @@ def r_audit(h, user, qs):
     return {'items': STORE.all('SELECT id, ts, user, kind, action, target, detail, jid FROM audit ORDER BY id DESC LIMIT ?', (limit,))}
 
 
+def r_jobs(h, user, qs):
+    return JOBS.list_jobs()
+
+
+def r_job(h, user, qs, jid):
+    return JOBS.list_job(jid)
+
+
 def r_metrics(h, user, qs):
     hours = qint(qs, 'hours', 12, 1, 24)
     ts = time.time()
@@ -792,7 +805,8 @@ ROUTES = [(m, re.compile('^' + p + '$'), f) for m, p, f in (
     ('POST', '/schedules/([0-9a-f]{32})/run', r_sched_run),
     ('GET', '/upcoming', r_upcoming), ('POST', '/origins', r_origins),
     ('GET', '/notifications', r_notes), ('POST', '/notifications/read', r_notes_read),
-    ('GET', '/audit', r_audit), ('GET', '/metrics', r_metrics)) + compliance.ROUTES]
+    ('GET', '/audit', r_audit), ('GET', '/metrics', r_metrics),
+    ('GET', '/jobs', r_jobs), ('GET', '/jobs/(\\d{20})', r_job)) + compliance.ROUTES]
 
 
 class Api(BaseHTTPRequestHandler):
@@ -865,10 +879,11 @@ class Api(BaseHTTPRequestHandler):
 
 
 def main():
-    global STORE, AUTH
+    global STORE, AUTH, JOBS
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format='%(levelname)s %(threadName)s: %(message)s')
     STORE = Store(DB_PATH)
     AUTH = Auth()
+    JOBS = jobcache.JobCache(dict(OPTS))
     compliance.init(store=STORE, opts=OPTS, audit=audit, notify=notify, kv_get=kv_get, kv_put=kv_put, ApiError=ApiError,
                     TARGET_TYPES=TARGET_TYPES)
     rec = Recorder()
