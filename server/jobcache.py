@@ -4,9 +4,11 @@ Through salt-api, every jobs.list_job or jobs.list_jobs call starts a runner: ab
 one at a time (salt-api fails on parallel runner calls), and each call adds a runner job to the job cache itself.
 Activity reads 15 job results, so a page took 10 seconds or more.
 
-The console service keeps one loader of the same runner functions (jobs.list_jobs and jobs.list_job) and calls them
-directly: no runner job, no event, no salt-api queue. The job list is kept until a new job is published (the event loop
-calls invalidate()) and at most LIST_TTL seconds. Results are the same data salt-api returns.
+The console service keeps one loader of the runner function jobs.list_jobs and calls it directly: no runner job, no
+event, no salt-api queue. The job list is kept until a new job is published (the event loop calls invalidate()) and at
+most LIST_TTL seconds. A single job is read the way jobs.list_job reads it (the master job cache returner's get_load and
+get_jid), but with one MasterMinion kept for the life of the service instead of a new one per call. Results are the
+same data salt-api returns.
 """
 import logging
 import re
@@ -14,6 +16,8 @@ import threading
 import time
 
 import salt.loader
+import salt.minion
+import salt.runners.jobs
 
 log = logging.getLogger('salt-console.jobcache')
 LIST_TTL = 30
@@ -25,6 +29,7 @@ class JobCache:
         self.opts = opts
         self.lock = threading.Lock()
         self.fns = None
+        self.mm = None
         self.jobs = None
         self.jobs_ts = 0.0
         self.gen = 0
@@ -49,8 +54,19 @@ class JobCache:
             self.jobs, self.jobs_ts = (gen, data), time.time()
             return data
 
+    def _returners(self):
+        if self.mm is None:
+            with self.lock:
+                if self.mm is None:
+                    self.mm = salt.minion.MasterMinion(self.opts, states=False, rend=False, matcher=False)
+        return self.mm.returners
+
     def list_job(self, jid):
         if not JID.match(jid or ''):
             raise ValueError('not a job id: %s' % jid)
-        with self.lock:
-            return self._fns()['jobs.list_job'](jid)
+        rets = self._returners()
+        name = self.opts.get('master_job_cache') or 'local_cache'
+        ret = {'jid': jid}
+        ret.update(salt.runners.jobs._format_jid_instance(jid, rets['%s.get_load' % name](jid) or {}))
+        ret['Result'] = rets['%s.get_jid' % name](jid) or {}
+        return ret
